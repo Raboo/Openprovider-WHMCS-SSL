@@ -137,15 +137,24 @@ class Controller
             $where = ['id' => '1'];
             $baseUrl = $helper->fetch_table_record('modssl_api_setting', $where, 'singleValue', 'api_url');
 
-            $allWhmProduct = $helper->fetch_table_record('tblproducts', [], '');
+            $allWhmProduct = Capsule::table('tblproducts')
+                ->where(function ($query) {
+                    $query->where('servertype', 'openprovider_ssl')
+                        ->orWhereIn('id', function ($query) {
+                            $query->select('pid')->from('modssl_product_info');
+                        });
+                })
+                ->get();
 
-            $allSslProduct = $apiCall->get($baseUrl . "/ssl/products", [], "Get SSL Product List");
+            // with_price=true is required: prices[] is omitted otherwise and
+            // warranty.price is the warranty amount, not the certificate price.
+            $allSslProduct = $apiCall->get($baseUrl . "/ssl/products?with_price=true&limit=1000", [], "Get SSL Product List");
             // Get SSl Product List
             if (($whmcs->get_req_var("ajaxaction") == "Get SSL Product") && ($whmcs->get_req_var("ajaxcall") == "true")) {
 
                 // Check if HTTP code is not 200
                 if ($allSslProduct['httpcode'] != '200') {
-                    $helper->sendResponse(false, $allSslProduct['result']->desc);
+                    $helper->sendResponse(false, $allSslProduct['result']->desc ?? 'Unable to retrieve SSL products.');
                 }
 
                 // Check if the results are empty
@@ -175,12 +184,19 @@ class Controller
                             </thead>
                             <tbody>';
                 foreach ($allSslProduct['result']->data->results as $product) {
+                    $priceData = $helper->getResellerPrices($product);
+                    $displayPrice = '';
+
+                    if ($priceData['currency'] !== null && !empty($priceData['prices'])) {
+                        $displayPrice = reset($priceData['prices']) . ' ' . $priceData['currency'];
+                    }
+
                     $html .= '
                             <tr>
                                 <td style="display:none"><input type="text" name="id[]" value="' . ($product->id) . '" class="form-control no-border" readonly></td>
                                 <td><input type="text" name="provider[]" value="' . ($product->brand_name) . '" class="form-control no-border" readonly></td>
                                 <td ><input type="text" name="product_name[]" value="' . ($product->name) . '" class="form-control no-border" readonly></td>
-                                <td style="display:none"><input type="text" name="product_price[]" value="' . ($product->warranty->product->price) . ' ' . ($product->warranty->product->currency) . '" class="form-control no-border" readonly></td>
+                                <td style="display:none"><input type="text" name="product_price[]" value="' . htmlspecialchars($displayPrice, ENT_QUOTES, 'UTF-8') . '" class="form-control no-border" readonly></td>
                                 <td><input type="number" name="max_domains[]" value="' . ($product->max_domains) . '" class="form-control no-border" readonly></td>
                                 <td><input type="text" name="delivery_time[]" value="' . ($product->delivery_time) . '" class="form-control no-border" readonly></td>
                             </tr>';
@@ -201,17 +217,27 @@ class Controller
                 $data = html_entity_decode($whmcs->get_req_var("data"));
                 parse_str($data, $dataArray);
 
+                // Re-fetch with prices instead of trusting the hidden price field.
+                $apiProducts = $apiCall->get($baseUrl . "/ssl/products?with_price=true&limit=1000", [], "Get SSL Product List");
+
+                if (($apiProducts['httpcode'] ?? 0) != 200 || empty($apiProducts['result']->data->results)) {
+                    $helper->sendResponse(false, $apiProducts['result']->desc ?? 'Unable to retrieve SSL products.');
+                }
+
+                $sslProducts = [];
+
+                foreach ($apiProducts['result']->data->results as $sslProduct) {
+                    $sslProducts[(string) $sslProduct->id] = $sslProduct;
+                }
+
                 $finalProducts = [];
 
-                // Assuming the arrays in $dataArray are of the same length
-                foreach ($dataArray['product_name'] as $key => $productName) {
-                    $finalProducts[$dataArray['id'][$key]] = [
-                        // 'id' => $dataArray['id'][$i],
+                foreach (($dataArray['product_name'] ?? []) as $key => $productName) {
+                    $finalProducts[(string) ($dataArray['id'][$key] ?? '')] = [
                         'product_name' => $productName,
-                        'provider' => $dataArray['provider'][$key],
-                        'product_price' => $dataArray['product_price'][$key],
-                        'max_domains' => $dataArray['max_domains'][$key],
-                        'delivery_time' => $dataArray['delivery_time'][$key]
+                        'provider' => $dataArray['provider'][$key] ?? '',
+                        'max_domains' => $dataArray['max_domains'][$key] ?? '',
+                        'delivery_time' => $dataArray['delivery_time'][$key] ?? '',
                     ];
                 }
 
@@ -232,29 +258,59 @@ class Controller
                     ]);
                 }
 
-                $price = '';
+                $setMargin = (float) Capsule::table("tbladdonmodules")
+                    ->where('module', 'openprovider_ssl')
+                    ->where('setting', 'margin')
+                    ->value('value');
+
+                $rates = $helper->getCurrencyRates();
+                $failedProducts = [];
 
                 foreach ($finalProducts as $key => $product) {
-                    // Check if the product already exists in the 'tblproducts' table based on configoption1
-                    $existingProduct = Capsule::table('tblproducts')->where('configoption8', $key)->first();
+                    $sslProduct = $sslProducts[(string) $key] ?? null;
 
-                    $price_parts = explode(' ', $product['product_price']); // Split the string at the space
-                    $price = (float)$price_parts[0]; // Monthly price
+                    if (empty($sslProduct)) {
+                        $failedProducts[] = $product['product_name'];
+                        continue;
+                    }
 
-                    $payType = ($price == 0 ? 'free' : 'recurring');
+                    $existingProduct = Capsule::table('tblproducts')
+                        ->where(function ($query) use ($key) {
+                            $query->where('configoption8', $key)
+                                ->orWhere(function ($query) use ($key) {
+                                    $query->where('servertype', 'openprovider_ssl')
+                                        ->where('configoption1', $key);
+                                });
+                        })
+                        ->first();
+
+                    $period = ((int) ($existingProduct->configoption5 ?? 0) === 2) ? 2 : 1;
+                    $priceData = $helper->getResellerPrices($sslProduct);
+
+                    if ($priceData['currency'] === null || !isset($priceData['prices'][$period])) {
+                        $failedProducts[] = $product['product_name'];
+                        continue;
+                    }
+
+                    $netPrice = $priceData['prices'][$period];
+                    $price = $netPrice * (1 + $setMargin / 100);
+                    $payType = ($price > 0 ? 'recurring' : 'free');
+                    $displayPrice = $netPrice . ' ' . $priceData['currency'];
 
                     if (!empty($existingProduct)) {
-                        Capsule::table('tblproducts')->where('configoption8', $key)->update([
+                        Capsule::table('tblproducts')->where('id', $existingProduct->id)->update([
                             'gid' => $groupId,
                             'name' => $product['product_name'],
                             "paytype" => $payType,
                             "showdomainoptions" => 1,
+                            'configoption8' => $key,
                             'configoption9' => $product['provider'],
-                            'configoption10' => $product['product_price'],
+                            'configoption10' => $displayPrice,
                             'configoption11' => $product['max_domains'],
                             'configoption12' => $product['delivery_time'],
                         ]);
-                        // 'module' => 'openprovider_ssl',
+
+                        $pid = $existingProduct->id;
                     } else {
 
                         $postData = array(
@@ -269,18 +325,17 @@ class Controller
                             return;
                         }
 
-                        Capsule::table('tblproducts')->where('id', $createProduct['pid'])->update([
+                        $pid = $createProduct['pid'];
+
+                        Capsule::table('tblproducts')->where('id', $pid)->update([
+                            'configoption1' => $key,
                             'configoption8' => $key,
                             'configoption9' => $product['provider'],
-                            'configoption10' => $product['product_price'],
+                            'configoption10' => $displayPrice,
                             'configoption11' => $product['max_domains'],
                             'configoption12' => $product['delivery_time'],
                         ]);
-
-                        $whmcsPid = $createProduct['pid'];
                     }
-
-                    $pid = $whmcsPid ?? $existingProduct->id;
 
                     $existingGrp = Capsule::table('modssl_product_info')->where('ssl_pid', $key)->first();
                     if (empty($existingGrp)) {
@@ -298,24 +353,17 @@ class Controller
                         ]);
                     }
 
-                    if ($price == 0) {
-                        continue;
-                    }
-
-                    $setMargin = Capsule::table("tbladdonmodules")
-                        ->where('module', 'openprovider_ssl')
-                        ->where('setting', 'margin')
-                        ->value('value');
-
-                    $marginPrice =   $price * $setMargin / 100;
-                    $price = ($marginPrice + $price);
-
-                    $productPrices = $helper->productPrices($price);
-
-                    $updateproductprice = $helper->updateprice($price_parts[1], $pid, 'product', $productPrices);
+                    $productPrices = $helper->productPrices($price, $period);
+                    $helper->updateprice($priceData['currency'], $pid, 'product', $productPrices, $rates);
                 }
 
-                $helper->sendResponse(true, $lang['sync_success']);
+                $message = $lang['sync_success'];
+
+                if (!empty($failedProducts)) {
+                    $message .= ' ' . sprintf($lang['price_sync_failed'] ?? 'The following products could not be priced: %s.', implode(', ', $failedProducts));
+                }
+
+                $helper->sendResponse(true, $message);
             }
         }
        

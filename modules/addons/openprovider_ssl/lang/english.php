@@ -34,6 +34,7 @@ $_ADDONLANG['max_domains'] = "Max Domains";
 $_ADDONLANG['delivery_time'] = "Delivery Time";
 $_ADDONLANG['create_product'] = "Create Product";
 $_ADDONLANG['sync_success'] = "Product Created successfully!";
+$_ADDONLANG['price_sync_failed'] = "The following products could not be priced: %s.";
 
 /* Logs */
 $_ADDONLANG['logs'] = "Logs";

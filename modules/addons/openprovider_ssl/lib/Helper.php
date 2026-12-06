@@ -202,66 +202,172 @@ class Helper
         }
     }
 
-    public function getWhmcsConversionRate()
+    /**
+     * Extract the reseller (cost) price for every certificate period returned by
+     * Openprovider. The API only returns this data when the request includes
+     * with_price=true.
+     *
+     * @return array{currency: string|null, prices: array<int, float>}
+     */
+    public function getResellerPrices($product)
     {
-        try {
-            $defaultEuroExchangeRates = [];
+        $prices = [];
+        $currency = null;
 
-            foreach (\WHMCS\Utility\CurrencyExchange::fetchCurrentRates() as $key =>  $exchangeRate) {
-                $defaultEuroExchangeRates[$key] = $exchangeRate;
+        foreach (($product->prices ?? []) as $entry) {
+            $reseller = $entry->price->reseller ?? null;
+
+            if (empty($reseller) || !isset($reseller->price)) {
+                continue;
             }
 
-            return $defaultEuroExchangeRates;
-        } catch (\Exception $e) {
-            throw new \Exception('Error: ' . $e->getMessage());
+            $prices[(int) $entry->period] = (float) $reseller->price;
+
+            if ($currency === null && !empty($reseller->currency)) {
+                $currency = strtoupper($reseller->currency);
+            }
         }
-    }
-    public function productPrices($price)
-    {
-        $productPrices = [
-            'monthly' => $price,                          // Monthly price
-            'quarterly' => $price * 3,                    // Quarterly price (3 months)
-            'semiannually' => $price * 6,                  // Semiannually price (6 months)
-            'annually' => $price * 12,                     // Annually price (12 months)
-            'biannually' => $price * 24,                   // Biannually price (24 months)
-            'triennially' => $price * 36,                  // Triennially price (36 months)
-        ];
-        return $productPrices;
+
+        ksort($prices);
+
+        return ['currency' => $currency, 'prices' => $prices];
     }
 
-    public function updateprice($productCurrency, $relid, $type, $productPrices = [])
+    /**
+     * Build the tblpricing values for a certificate period. Openprovider
+     * prices are per certificate period (1 = one year, 2 = two years), not
+     * per month, so only the billing cycle matching the certificate term is
+     * priced. All other cycles are marked as not offered by updateprice().
+     */
+    public function productPrices($price, $period = 1)
+    {
+        $cycle = ((int) $period === 2) ? 'biennially' : 'annually';
+
+        return [
+            'monthly' => 0,
+            'quarterly' => 0,
+            'semiannually' => 0,
+            'annually' => $cycle === 'annually' ? $price : 0,
+            'biennially' => $cycle === 'biennially' ? $price : 0,
+            'triennially' => 0,
+        ];
+    }
+
+    /**
+     * Exchange rates as "units of currency per 1 default currency", the same
+     * convention WHMCS uses for tblcurrencies.rate. Configured currencies use
+     * the shop's own rate; currencies that are not configured (for example the
+     * currency Openprovider bills in) are taken from ECB and normalised to the
+     * shop's default currency.
+     */
+    public function getCurrencyRates()
+    {
+        static $rates = null;
+
+        if ($rates !== null) {
+            return $rates;
+        }
+
+        $rates = [];
+        $defaultCode = null;
+        $currencies = Capsule::table('tblcurrencies')->get();
+
+        foreach ($currencies as $currency) {
+            $code = strtoupper($currency->code);
+            $rates[$code] = (float) $currency->rate;
+
+            if ((int) $currency->default === 1) {
+                $defaultCode = $code;
+            }
+        }
+
+        if ($defaultCode === null && count($currencies) > 0) {
+            $defaultCode = strtoupper($currencies[0]->code);
+        }
+
+        $ecbRates = [];
+
+        try {
+            foreach (\WHMCS\Utility\CurrencyExchange::fetchCurrentRates() as $code => $rate) {
+                $ecbRates[strtoupper($code)] = (float) $rate;
+            }
+        } catch (\Throwable $e) {
+            $ecbRates = [];
+        }
+
+        // ECB publishes rates relative to EUR. Normalise them to the shop's
+        // default currency before mixing them with tblcurrencies.rate.
+        if ($defaultCode !== null && !empty($ecbRates[$defaultCode])) {
+            foreach ($ecbRates as $code => $rate) {
+                if (!isset($rates[$code])) {
+                    $rates[$code] = $rate / $ecbRates[$defaultCode];
+                }
+            }
+        }
+
+        return $rates;
+    }
+
+    public function updateprice($productCurrency, $relid, $type, $productPrices = [], $rates = null)
     {
         $currencies = $this->fetch_table_record("tblcurrencies", [], '');
-        // $defaultEuroExchangeRates = $this->helper->getWhmcsConversionRate();
+
         if (!isset($currencies[0])) {
-            throw new \Exception('Error: Please enable atleat one currency!.');
+            throw new \Exception('Error: Please enable at least one currency.');
         }
-        $defaultEuroExchangeRates = $this->getWhmcsConversionRate();
 
-        foreach ($currencies as $key => $currency) {
-            $monthly = ($productPrices["monthly"] == 0 ? 0 : round(($productPrices["monthly"] / $defaultEuroExchangeRates[$productCurrency]) * $defaultEuroExchangeRates[$currency->code], 5));
+        $rates = $rates ?? $this->getCurrencyRates();
+        $productCurrency = strtoupper((string) $productCurrency);
 
-            $quarterly =  ($productPrices["quarterly"] == 0 ? 0 : round(($productPrices["quarterly"] / $defaultEuroExchangeRates[$productCurrency]) * $defaultEuroExchangeRates[$currency->code], 5));
-            $semiannually =  ($productPrices["semiannually"] == 0 ? 0 : round(($productPrices["semiannually"] / $defaultEuroExchangeRates[$productCurrency]) * $defaultEuroExchangeRates[$currency->code], 5));
-            $annually =  ($productPrices["annually"] == 0 ? 0 : round(($productPrices["annually"] / $defaultEuroExchangeRates[$productCurrency]) * $defaultEuroExchangeRates[$currency->code], 5));
+        if (!isset($rates[$productCurrency]) || (float) $rates[$productCurrency] == 0.0) {
+            throw new \Exception("No exchange rate available for currency {$productCurrency}.");
+        }
 
-            $bianually =  ($productPrices["biannually"] == 0 ? 0 : round(($productPrices["biannually"] / $defaultEuroExchangeRates[$productCurrency]) * $defaultEuroExchangeRates[$currency->code], 5));
-            $triennially =  ($productPrices["triennially"] == 0 ? 0 : round(($productPrices["triennially"] / $defaultEuroExchangeRates[$productCurrency]) * $defaultEuroExchangeRates[$currency->code], 5));
+        $cycles = ['monthly', 'quarterly', 'semiannually', 'annually', 'biennially', 'triennially'];
 
-            if ($type != "configoptions") {
-                $monthly = ($monthly == 0 || $monthly == "0.00" ? "-1.00" : $monthly);
-                $quarterly = ($quarterly == 0 || $quarterly == "0.00" ? "-1.00" : $quarterly);
-                $semiannually = ($semiannually == 0 || $semiannually == "0.00" ? "-1.00" : $semiannually);
-                $annually = ($annually == 0 || $annually == "0.00" ? "-1.00" : $annually);
-                $bianually = ($bianually == 0 || $bianually == "0.00" ? "-1.00" : $bianually);
-                $triennially = ($triennially == 0 || $triennially == "0.00" ? "-1.00" : $triennially);
+        foreach ($currencies as $currency) {
+            $targetCurrency = strtoupper($currency->code);
+
+            if (!isset($rates[$targetCurrency]) || (float) $rates[$targetCurrency] == 0.0) {
+                throw new \Exception("No exchange rate available for currency {$targetCurrency}.");
+            }
+
+            $values = [];
+
+            foreach ($cycles as $cycle) {
+                $value = isset($productPrices[$cycle]) ? (float) $productPrices[$cycle] : 0.0;
+
+                if ($value == 0.0) {
+                    $values[$cycle] = ($type !== 'configoptions') ? '-1.00' : 0;
+                    continue;
+                }
+
+                $values[$cycle] = round(
+                    $value / (float) $rates[$productCurrency] * (float) $rates[$targetCurrency],
+                    5
+                );
             }
 
             $select = $this->fetch_table_record("tblpricing", ["type" => $type, "relid" => $relid, 'currency' => $currency->id], "singleRowData");
-            if (empty($select) && !isset($select->id)) {
-                Capsule::table('tblpricing')->insertGetId(array('type' => $type, 'relid' => $relid, 'monthly' => $monthly, 'quarterly' => $quarterly, 'semiannually' => $semiannually, 'annually' => $annually, 'biennially' => $bianually, 'currency' => $currency->id, "triennially" => $triennially));
+
+            if (empty($select)) {
+                Capsule::table('tblpricing')->insertGetId([
+                    'type' => $type,
+                    'relid' => $relid,
+                    'currency' => $currency->id,
+                    'monthly' => $values['monthly'],
+                    'quarterly' => $values['quarterly'],
+                    'semiannually' => $values['semiannually'],
+                    'annually' => $values['annually'],
+                    'biennially' => $values['biennially'],
+                    'triennially' => $values['triennially'],
+                ]);
             } else {
-                Capsule::table('tblpricing')->where("type", $type)->where("relid", $relid)->where('currency', $currency->id)->update(['monthly' => $monthly, 'quarterly' => $quarterly, 'semiannually' => $semiannually, 'annually' => $annually, 'biennially' => $bianually, "triennially" => $triennially]);
+                Capsule::table('tblpricing')
+                    ->where("type", $type)
+                    ->where("relid", $relid)
+                    ->where('currency', $currency->id)
+                    ->update($values);
             }
         }
 
